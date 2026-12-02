@@ -1798,6 +1798,74 @@ def _active_airbnb_stays(
     return active
 
 
+def _active_public_checkout_drafts(
+    supabase: Client,
+    start_date: date | None = None,
+    end_date: date | None = None,
+) -> list[dict[str, Any]]:
+    """Return unexpired public checkout drafts as booking-shaped hold rows."""
+    try:
+        response = (
+            supabase.table("public_booking_checkouts")
+            .select("booking_payload,expires_at")
+            .gt("expires_at", datetime.now(timezone.utc).isoformat())
+            .execute()
+        )
+    except Exception as error:
+        logger.exception("Could not read public checkout reservation holds.")
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Public booking availability is unavailable. Apply the latest "
+                "public checkout hold migration and retry."
+            ),
+        ) from error
+
+    now = datetime.now(timezone.utc)
+    active: list[dict[str, Any]] = []
+    for row in _attr(response, "data", []) or []:
+        payload = row.get("booking_payload")
+        if not isinstance(payload, dict):
+            logger.error("Public checkout hold has an invalid booking payload.")
+            raise HTTPException(
+                status_code=503,
+                detail="A reservation hold could not be verified. Please retry shortly.",
+            )
+        expires_at = row.get("expires_at")
+        try:
+            expires = datetime.fromisoformat(
+                str(expires_at).replace("Z", "+00:00")
+            )
+            if expires.tzinfo is None:
+                expires = expires.replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            logger.error("Public checkout hold has an invalid expiration.")
+            raise HTTPException(
+                status_code=503,
+                detail="A reservation hold could not be verified. Please retry shortly.",
+            )
+        if expires <= now or not _availability_blocks_booking(payload):
+            continue
+        if start_date and end_date:
+            try:
+                check_in = date.fromisoformat(
+                    str(payload["check_in_date"])[:10]
+                )
+                check_out = date.fromisoformat(
+                    str(payload["check_out_date"])[:10]
+                )
+            except (KeyError, TypeError, ValueError):
+                logger.error("Public checkout hold has invalid stay dates.")
+                raise HTTPException(
+                    status_code=503,
+                    detail="A reservation hold could not be verified. Please retry shortly.",
+                )
+            if check_in >= end_date or check_out <= start_date:
+                continue
+        active.append(payload)
+    return active
+
+
 def _expire_stale_public_booking_holds(
     supabase: Client,
 ) -> int:
@@ -4591,6 +4659,14 @@ def public_booking_availability(
         ):
             blocked_villas.update(row.get("villa_ids") or [str(row.get("villa_id"))])
 
+    for draft in _active_public_checkout_drafts(
+        service, check_in_date, requested_checkout
+    ):
+        if _villa_date_conflict(draft, check_in_date, requested_checkout):
+            blocked_villas.update(
+                draft.get("villa_ids") or [str(draft.get("villa_id") or "")]
+            )
+
     for stay in _active_airbnb_stays(service, check_in_date, requested_checkout):
         if _villa_date_conflict(
             {
@@ -4722,6 +4798,27 @@ def public_booking_calendar_availability(
 
             current_day += timedelta(days=1)
 
+    for draft in _active_public_checkout_drafts(
+        service, start_date, end_date + timedelta(days=1)
+    ):
+        draft_villa_ids = draft.get("villa_ids") or [
+            str(draft.get("villa_id") or "")
+        ]
+        if not any(draft_villa_ids):
+            continue
+        current_day = start_date
+        while current_day <= end_date:
+            if _villa_date_conflict(
+                draft,
+                current_day,
+                current_day + timedelta(days=1),
+            ):
+                blocked_by_date.setdefault(
+                    current_day.isoformat(),
+                    set(),
+                ).update(draft_villa_ids)
+            current_day += timedelta(days=1)
+
     for stay in _active_airbnb_stays(service, start_date, end_date + timedelta(days=1)):
         stay_row = {
             "villa_ids": stay.get("villa_ids") or [],
@@ -4790,10 +4887,56 @@ def public_booking_calendar_availability(
 def create_public_booking(data: PublicBookingCreateRequest):
     creation = _prepare_public_booking(data, draft_only=True)
     booking = creation["booking"]
-    _service().table("public_booking_checkouts").insert({
-        "id": booking["id"], "booking_payload": booking,
-        "expires_at": booking["hold_expires_at"],
-    }).execute()
+    try:
+        _service().rpc(
+            "create_public_booking_checkout_hold",
+            {
+                "p_checkout_id": booking["id"],
+                "p_booking_payload": booking,
+                "p_expires_at": booking["hold_expires_at"],
+            },
+        ).execute()
+    except Exception as error:
+        message = str(error).lower()
+        if "villa is no longer available" in message:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "That villa was just reserved by another guest. "
+                    "Choose another available villa."
+                ),
+            ) from error
+        rpc_not_installed = (
+            "pgrst202" in message
+            or "could not find the function" in message
+            or "function public.create_public_booking_checkout_hold" in message
+            or "create_public_booking_checkout_hold" in message
+            and "does not exist" in message
+        )
+        if rpc_not_installed:
+            try:
+                _service().table("public_booking_checkouts").insert({
+                    "id": booking["id"],
+                    "booking_payload": booking,
+                    "expires_at": booking["hold_expires_at"],
+                }).execute()
+                return {
+                    "message": "Checkout prepared. Your booking is saved only after verified payment.",
+                    "booking": _safe_public_booking(booking),
+                    "booking_access_token": creation["booking_access_token"],
+                }
+            except Exception:
+                logger.exception(
+                    "Could not create the public booking checkout hold fallback."
+                )
+        logger.exception("Could not create the public booking checkout hold.")
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Checkout could not reserve the selected dates. Please retry "
+                "in a moment or contact The Villa if the problem continues."
+            ),
+        ) from error
     return {
         "message": "Checkout prepared. Your booking is saved only after verified payment.",
         "booking": _safe_public_booking(booking),
@@ -4865,6 +5008,27 @@ def _prepare_public_booking(data: PublicBookingCreateRequest, *, draft_only: boo
     for row in _attr(existing_response, "data", []) or []:
         if _villa_date_conflict(row, data.check_in_date, requested_check_out):
             reserved_ids.update(row.get("villa_ids") or [row.get("villa_id")])
+    for draft in _active_public_checkout_drafts(
+        service, data.check_in_date, requested_check_out
+    ):
+        draft_villa_ids = set(
+            draft.get("villa_ids") or [str(draft.get("villa_id") or "")]
+        )
+        if (
+            draft_villa_ids & set(chosen_ids)
+            and _villa_date_conflict(
+                draft, data.check_in_date, requested_check_out
+            )
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "That villa was just reserved by another guest. "
+                    "Choose another available villa."
+                ),
+            )
+        if _villa_date_conflict(draft, data.check_in_date, requested_check_out):
+            reserved_ids.update(draft_villa_ids)
     for stay in _active_airbnb_stays(service, data.check_in_date, requested_check_out):
         if _villa_date_conflict(
             {

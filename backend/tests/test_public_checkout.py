@@ -255,14 +255,62 @@ class PublicCheckoutTests(unittest.TestCase):
             self.client, draft
         )
 
-    def test_creation_stores_only_checkout_draft_and_no_email(self):
+    def test_creation_atomically_reserves_checkout_draft_and_no_email(self):
         self.env['_prepare_public_booking'] = MagicMock(return_value={'booking':self.booking,'booking_access_token':'secret'})
         result = self.env['create_public_booking'](SimpleNamespace(email='guest@example.com'))
         self.assertEqual(result['booking_access_token'],'secret')
-        self.assertEqual([c.args[0] for c in self.client.table.call_args_list],['public_booking_checkouts'])
+        self.client.rpc.assert_called_once_with(
+            'create_public_booking_checkout_hold',
+            {
+                'p_checkout_id': self.booking['id'],
+                'p_booking_payload': self.booking,
+                'p_expires_at': self.booking['hold_expires_at'],
+            },
+        )
         self.env['_prepare_public_booking'].assert_called_once()
         self.assertTrue(self.env['_prepare_public_booking'].call_args.kwargs['draft_only'])
         self.env['_send_booking_confirmation_email'].assert_not_called()
+
+    def test_concurrent_conflict_returns_refresh_availability_message(self):
+        self.env['_prepare_public_booking'] = MagicMock(
+            return_value={
+                'booking': self.booking,
+                'booking_access_token': 'secret',
+            }
+        )
+        self.client.rpc.return_value.execute.side_effect = RuntimeError(
+            'Villa is no longer available for the selected dates'
+        )
+
+        with self.assertRaises(HTTPError) as caught:
+            self.env['create_public_booking'](
+                SimpleNamespace(email='guest@example.com')
+            )
+
+        self.assertEqual(caught.exception.status_code, 409)
+        self.assertIn('just reserved by another guest', str(caught.exception))
+        self.env['_send_booking_confirmation_email'].assert_not_called()
+
+    def test_creation_falls_back_when_hold_rpc_is_not_installed(self):
+        self.env['_prepare_public_booking'] = MagicMock(
+            return_value={
+                'booking': self.booking,
+                'booking_access_token': 'secret',
+            }
+        )
+        self.client.rpc.return_value.execute.side_effect = RuntimeError(
+            'Could not find the function public.create_public_booking_checkout_hold '
+            'in the schema cache'
+        )
+
+        result = self.env['create_public_booking'](
+            SimpleNamespace(email='guest@example.com')
+        )
+
+        self.assertEqual(result['booking_access_token'], 'secret')
+        inserted = self.client.table.return_value.insert.call_args.args[0]
+        self.assertEqual(inserted['id'], self.booking['id'])
+        self.assertEqual(inserted['booking_payload'], self.booking)
 
     def test_pending_failed_expired_do_not_create_booking(self):
         for state in ('pending','failed','expired'):
