@@ -6,11 +6,27 @@ from ml.recommendations import generate
 logger = logging.getLogger("thevilla.feedback.recommendations")
 
 
+class MissingRecommendationSchema(RuntimeError):
+    """Raised when the deployed database has not applied the recommendation migration."""
+
+
 def _data(response):
     value = getattr(response, "data", None)
     if isinstance(value, list):
         return value[0] if value else None
     return value
+
+
+def _is_missing_rpc(error):
+    code = str(getattr(error, "code", "") or "").upper()
+    status = getattr(error, "status_code", None)
+    message = str(error).lower()
+    return (
+        code == "PGRST202"
+        or status == 404
+        or "could not find the function" in message
+        or "pgrst202" in message
+    )
 
 
 def process_recommendation_job(client=None):
@@ -19,7 +35,14 @@ def process_recommendation_job(client=None):
         from admin import service_client
         client = service_client()
 
-    job = _data(client.rpc("claim_feedback_recommendation_job", {}).execute())
+    try:
+        job = _data(client.rpc("claim_feedback_recommendation_job", {}).execute())
+    except Exception as error:
+        if _is_missing_rpc(error):
+            raise MissingRecommendationSchema(
+                "Recommendation database migration is not installed."
+            ) from error
+        raise
     if not job:
         return False
 

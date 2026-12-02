@@ -2,7 +2,10 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from feedback_recommendations import process_recommendation_job
+from feedback_recommendations import (
+    MissingRecommendationSchema,
+    process_recommendation_job,
+)
 
 
 def response(data):
@@ -95,3 +98,13 @@ class FeedbackRecommendationWorkerTests(unittest.TestCase):
 
         finish = self.client.rpc.call_args_list[-1].args[1]
         self.assertFalse(finish['p_retryable'])
+
+    def test_missing_claim_rpc_is_reported_as_schema_error(self):
+        missing_rpc = RuntimeError(
+            'Could not find the function public.claim_feedback_recommendation_job '
+            'in the schema cache'
+        )
+        self.client.rpc.return_value.execute.side_effect = missing_rpc
+
+        with self.assertRaises(MissingRecommendationSchema):
+            process_recommendation_job(self.client)

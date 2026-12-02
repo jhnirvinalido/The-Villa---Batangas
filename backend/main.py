@@ -5183,7 +5183,11 @@ async def stop_feedback_analysis_worker():
 _feedback_recommendation_task = None
 
 async def feedback_recommendation_worker():
-    from feedback_recommendations import process_recommendation_job
+    from feedback_recommendations import (
+        MissingRecommendationSchema,
+        process_recommendation_job,
+    )
+    missing_schema_reported = False
     while True:
         try:
             processed = await asyncio.to_thread(process_recommendation_job)
@@ -5191,6 +5195,16 @@ async def feedback_recommendation_worker():
                 continue
         except asyncio.CancelledError:
             raise
+        except MissingRecommendationSchema:
+            if not missing_schema_reported:
+                logging.getLogger("thevilla.feedback.recommendations").warning(
+                    "Recommendation worker is paused: apply "
+                    "backend/migrations/20261102_feedback_recommendation_jobs.sql "
+                    "to Supabase."
+                )
+                missing_schema_reported = True
+            await asyncio.sleep(300)
+            continue
         except Exception:
             logging.getLogger("thevilla.feedback.recommendations").warning(
                 "Recommendation worker could not process a job. Check database and provider status."
