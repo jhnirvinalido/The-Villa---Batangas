@@ -2100,7 +2100,7 @@ def _paymongo_request(
             )
 
             raise HTTPException(
-                status_code=502,
+                status_code=503 if response.status_code == 401 else 502,
                 detail=_paymongo_error(
                     response,
                     payment_method=payment_method,
