@@ -21,7 +21,23 @@ export function formatUserFacingMessage(message) {
 
 export function getApiErrorMessage(payload, status) {
   const code = Number(status);
-  if (code === 405 || code >= 500) {
+  if (code === 405) {
+    return GENERIC_ERROR;
+  }
+  if (code === 502 || code === 503) {
+    const detail =
+      typeof payload?.detail === "string"
+        ? payload.detail.trim()
+        : "";
+    if (
+      /^PayMongo\b/i.test(detail)
+      || /^The payment service\b/i.test(detail)
+      || /^Checkout\b/i.test(detail)
+    ) {
+      return detail;
+    }
+  }
+  if (code >= 500) {
     return GENERIC_ERROR;
   }
   if (code === 429) {

@@ -42,6 +42,25 @@ test("specific validation details remain actionable", () => {
   assert.match(getApiErrorMessage({}, 409), /latest information has changed/i);
 });
 
+test("payment provider failures expose only safe PayMongo guidance", () => {
+  assert.match(
+    getApiErrorMessage({
+      detail: "PayMongo rejected the API key. Confirm PAYMONGO_SECRET_KEY.",
+    }, 502),
+    /PayMongo rejected the API key/i,
+  );
+  assert.match(
+    getApiErrorMessage({
+      detail: "The payment service could not be reached. Please try again.",
+    }, 502),
+    /payment service could not be reached/i,
+  );
+  assert.equal(
+    getApiErrorMessage({ detail: "Internal database details" }, 502),
+    "We couldn't complete that request. Please try again. If the problem continues, contact The Villa.",
+  );
+});
+
 test("empty errors receive the supplied fallback", () => {
   assert.equal(getUserFacingError(null, "Try again."), "Try again.");
 });
