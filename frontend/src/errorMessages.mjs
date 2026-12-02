@@ -24,7 +24,21 @@ export function getApiErrorMessage(payload, status) {
   if (code === 405) {
     return GENERIC_ERROR;
   }
-  if (code === 502 || code === 503) {
+  if (code === 502) {
+    const detail =
+      typeof payload?.detail === "string"
+        ? payload.detail.trim()
+        : "";
+    if (
+      /^PayMongo\b/i.test(detail)
+      || /^The payment service\b/i.test(detail)
+      || /^Secure checkout\b/i.test(detail)
+    ) {
+      return detail;
+    }
+    return "The secure payment service could not respond. Please try again.";
+  }
+  if (code === 503) {
     const detail =
       typeof payload?.detail === "string"
         ? payload.detail.trim()
@@ -76,6 +90,9 @@ export function getApiErrorMessage(payload, status) {
 export function getUserFacingError(error, fallback) {
   const status = Number(error?.status || error?.statusCode);
   if (status === 405 || status >= 500) {
+    if (status === 502) {
+      return "The secure payment service could not respond. Please try again.";
+    }
     return GENERIC_ERROR;
   }
   const message =

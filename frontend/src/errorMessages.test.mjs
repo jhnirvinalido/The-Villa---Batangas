@@ -57,7 +57,7 @@ test("payment provider failures expose only safe PayMongo guidance", () => {
   );
   assert.equal(
     getApiErrorMessage({ detail: "Internal database details" }, 502),
-    "We couldn't complete that request. Please try again. If the problem continues, contact The Villa.",
+    "The secure payment service could not respond. Please try again.",
   );
 });
 
